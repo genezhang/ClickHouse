@@ -75,6 +75,19 @@ std::string normalizePathString(const std::string & path)
     return normalized_result;
 }
 
+#if USE_AWS_S3
+/// For s3:// URIs (generic), bucket needs to match.
+/// For explicit http(s):// URIs, both bucket and endpoint must match.
+bool s3URIMatches(const S3::URI & target_uri, const std::string & base_bucket, const std::string & base_endpoint, const std::string & target_schema_normalized)
+{
+    bool bucket_matches = (target_uri.bucket == base_bucket);
+    bool endpoint_matches = (target_uri.endpoint == base_endpoint);
+    bool is_generic_s3_uri = (target_schema_normalized == "s3");
+    return bucket_matches && (endpoint_matches || is_generic_s3_uri);
+}
+#endif
+
+
 }
 
 // TODO: handle https://s3.amazonaws.com/bucketname/... properly
@@ -279,18 +292,16 @@ std::pair<DB::ObjectStoragePtr, std::string> resolveObjectStorageForPath(
 
     if (target_decomposed.scheme.empty())
     {
-        // Path has no scheme but wasn't caught by isRelativePath
-        // Treat it as relative and normalize to storage root
-        std::string normalized_key = normalizePathToStorageRoot(table_location, target_decomposed.key);
-        return {base_storage, normalized_key};
+        // Path has no scheme but wasn't caught by isRelativePath; treat it as relative and normalize to storage root
+        return {base_storage, normalizePathToStorageRoot(table_location, target_decomposed.key)};
     }
 
-    const std::string base_norm = normalizeSchema(table_location_decomposed.scheme);
-    const std::string target_norm = normalizeSchema(target_decomposed.scheme);
+    const std::string base_schema_normalized = normalizeSchema(table_location_decomposed.scheme);
+    const std::string target_schema_normalized = normalizeSchema(target_decomposed.scheme);
 
     // For S3 URIs, use S3::URI to properly handle all kinds of URIs, e.g. https://s3.amazonaws.com/bucket/... == s3://bucket/...
     #if USE_AWS_S3
-    if (target_norm == "s3" || target_norm == "https" || target_norm == "http")
+    if (target_schema_normalized == "s3" || target_schema_normalized == "https" || target_schema_normalized == "http")
     {
         try
         {
@@ -312,22 +323,13 @@ std::pair<DB::ObjectStoragePtr, std::string> resolveObjectStorageForPath(
                     const std::string base_bucket = s3_storage->getObjectsNamespace();
                     const std::string base_endpoint = s3_storage->getDescription();
                     
-                    // If bucket matches, use base storage. For s3:// URIs (which don't have explicit endpoint),
-                    // we should use base storage if bucket matches, regardless of endpoint.
-                    // For explicit http(s):// URIs, we require both bucket and endpoint to match.
-                    bool bucket_matches = (s3_uri.bucket == base_bucket);
-                    bool endpoint_matches = (s3_uri.endpoint == base_endpoint);
-                    bool is_generic_s3_uri = (target_norm == "s3");
-                    
-                    if (bucket_matches && (endpoint_matches || is_generic_s3_uri))
-                    {
+                    if (s3URIMatches(s3_uri, base_bucket, base_endpoint, target_schema_normalized))
                         use_base_storage = true;
-                    }
                 }
             }
             
-            // Also check if table_location is provided and matches
-            if (!use_base_storage && (base_norm == "s3" || base_norm == "https" || base_norm == "http"))
+            // Also check if table_location matches
+            if (!use_base_storage && (base_schema_normalized == "s3" || base_schema_normalized == "https" || base_schema_normalized == "http"))
             {
                 // Normalize s3a:// and s3n:// in table_location to s3:// for S3::URI parsing
                 std::string normalized_table_location = table_location;
@@ -336,29 +338,21 @@ std::pair<DB::ObjectStoragePtr, std::string> resolveObjectStorageForPath(
                     normalized_table_location = "s3://" + table_location_decomposed.authority + "/" + table_location_decomposed.key;
                 }
                 S3::URI base_s3_uri(normalized_table_location);
-
-                // For s3:// URIs, match by bucket only. For explicit http(s):// URIs, require both bucket and endpoint.
-                bool bucket_matches = (s3_uri.bucket == base_s3_uri.bucket);
-                bool endpoint_matches = (s3_uri.endpoint == base_s3_uri.endpoint);
-                bool is_generic_s3_uri = (target_norm == "s3");
                 
-                if (bucket_matches && (endpoint_matches || is_generic_s3_uri))
-                {
+                if (s3URIMatches(s3_uri, base_s3_uri.bucket, base_s3_uri.endpoint, target_schema_normalized))
                     use_base_storage = true;
-                }
             }
             
             if (use_base_storage)
                 return {base_storage, key_to_use};
 
-            const std::string cache_key = "s3://" + s3_uri.bucket + "@" + (s3_uri.endpoint.empty() ? "amazonaws.com" : s3_uri.endpoint);
+            const std::string storage_cache_key = "s3://" + s3_uri.bucket + "@" + (s3_uri.endpoint.empty() ? "amazonaws.com" : s3_uri.endpoint);
 
-            if (auto it = secondary_storages.find(cache_key); it != secondary_storages.end())
+            if (auto it = secondary_storages.find(storage_cache_key); it != secondary_storages.end())
                 return {it->second, key_to_use};
 
-            /// TODO: maybe do not invent new configuration. Use old one and clean up later
             Poco::AutoPtr<Poco::Util::MapConfiguration> cfg(new Poco::Util::MapConfiguration);
-            const std::string config_prefix = "object_storages." + cache_key;
+            const std::string config_prefix = "object_storages." + storage_cache_key;
 
             cfg->setString(config_prefix + ".object_storage_type", "s3");
 
@@ -395,9 +389,9 @@ std::pair<DB::ObjectStoragePtr, std::string> resolveObjectStorageForPath(
 
             auto & factory = DB::ObjectStorageFactory::instance();
 
-            DB::ObjectStoragePtr storage = factory.create(cache_key, *cfg, config_prefix, context, /*skip_access_check*/ true);
+            DB::ObjectStoragePtr storage = factory.create(storage_cache_key, *cfg, config_prefix, context, /*skip_access_check*/ true);
 
-            secondary_storages.emplace(cache_key, storage);
+            secondary_storages.emplace(storage_cache_key, storage);
             return {storage, key_to_use};
         }
         catch (const Exception &) // NOLINT
@@ -408,7 +402,7 @@ std::pair<DB::ObjectStoragePtr, std::string> resolveObjectStorageForPath(
     #endif
 
     // For HDFS URIs, check if we can reuse base storage
-    if (target_norm == "hdfs")
+    if (target_schema_normalized == "hdfs")
     {
         // Check if base storage is HDFS and matches the path's endpoint
         bool use_base_storage = false;
@@ -426,7 +420,7 @@ std::pair<DB::ObjectStoragePtr, std::string> resolveObjectStorageForPath(
                     base_endpoint = base_url;
                 
                 // For HDFS, compare endpoints (namenode addresses)
-                std::string target_endpoint = target_norm + "://" + target_decomposed.authority;
+                std::string target_endpoint = target_schema_normalized + "://" + target_decomposed.authority;
                 
                 if (base_endpoint == target_endpoint)
                 {
@@ -437,10 +431,10 @@ std::pair<DB::ObjectStoragePtr, std::string> resolveObjectStorageForPath(
         }
         
         // Also check if table_location is provided and matches
-        if (!use_base_storage && base_norm == "hdfs")
+        if (!use_base_storage && base_schema_normalized == "hdfs")
         {
-            std::string base_endpoint = base_norm + "://" + table_location_decomposed.authority;
-            std::string target_endpoint = target_norm + "://" + target_decomposed.authority;
+            std::string base_endpoint = base_schema_normalized + "://" + table_location_decomposed.authority;
+            std::string target_endpoint = target_schema_normalized + "://" + target_decomposed.authority;
             
             if (base_endpoint == target_endpoint)
             {
@@ -453,12 +447,12 @@ std::pair<DB::ObjectStoragePtr, std::string> resolveObjectStorageForPath(
     }
 
     // Reuse base storage if scheme and authority (bucket) matches
-    if (base_norm == target_norm && table_location_decomposed.authority == target_decomposed.authority)
+    if (base_schema_normalized == target_schema_normalized && table_location_decomposed.authority == target_decomposed.authority)
     {
         return {base_storage, target_decomposed.key};
     }
 
-    const std::string cache_key = target_norm + "://" + target_decomposed.authority;
+    const std::string cache_key = target_schema_normalized + "://" + target_decomposed.authority;
     if (auto it = secondary_storages.find(cache_key); it != secondary_storages.end())
     {
         return {it->second, target_decomposed.key};
@@ -467,27 +461,27 @@ std::pair<DB::ObjectStoragePtr, std::string> resolveObjectStorageForPath(
     /// TODO: maybe do not invent new configuration. Use old one and clean up later
     Poco::AutoPtr<Poco::Util::MapConfiguration> cfg(new Poco::Util::MapConfiguration);
 
-    const std::string type_for_factory = factoryTypeForScheme(target_norm);
+    const std::string type_for_factory = factoryTypeForScheme(target_schema_normalized);
     if (type_for_factory.empty())
-        throw DB::Exception(DB::ErrorCodes::BAD_ARGUMENTS, "Unsupported storage scheme '{}' in path '{}'", target_norm, path);
+        throw DB::Exception(DB::ErrorCodes::BAD_ARGUMENTS, "Unsupported storage scheme '{}' in path '{}'", target_schema_normalized, path);
 
     const std::string config_prefix = "object_storages." + cache_key;
 
     cfg->setString(config_prefix + ".object_storage_type", type_for_factory);
 
-    if (target_norm == "s3" || target_norm == "abfs")
+    if (target_schema_normalized == "s3" || target_schema_normalized == "abfs")
     {
-        cfg->setString(config_prefix + ".endpoint", target_norm + "://" + target_decomposed.authority);
+        cfg->setString(config_prefix + ".endpoint", target_schema_normalized + "://" + target_decomposed.authority);
     }
-    else if (target_norm == "hdfs")
+    else if (target_schema_normalized == "hdfs")
     {
         // HDFS endpoint must end with '/'
-        auto endpoint = target_norm + "://" + target_decomposed.authority;
+        auto endpoint = target_schema_normalized + "://" + target_decomposed.authority;
         if (!endpoint.empty() && endpoint.back() != '/')
             endpoint.push_back('/');
         cfg->setString(config_prefix + ".endpoint", endpoint);
     }
-    else if (target_norm == "file")
+    else if (target_schema_normalized == "file")
     {
         // For file:// URIs, extract the directory path
         // file:///absolute/path/to/file -> path = /absolute/path/to/, key = /absolute/path/to/file (full path)
