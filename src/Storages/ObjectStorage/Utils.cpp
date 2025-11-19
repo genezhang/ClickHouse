@@ -13,6 +13,7 @@
 #include <Poco/Util/MapConfiguration.h>
 #include <IO/S3/URI.h>
 #include <filesystem>
+#include <functional>
 #if USE_AWS_S3
 #include <Disks/ObjectStorages/S3/S3ObjectStorage.h>
 #endif
@@ -87,6 +88,31 @@ bool s3URIMatches(const S3::URI & target_uri, const std::string & base_bucket, c
 }
 #endif
 
+std::pair<ObjectStoragePtr, std::string> getOrCreateStorage(
+    const std::string & cache_key,
+    const std::string & key_to_use,
+    const std::string & storage_type,
+    std::map<std::string, ObjectStoragePtr> & secondary_storages,
+    const ContextPtr & context,
+    std::function<void(Poco::Util::MapConfiguration &, const std::string &)> configure_fn)
+{
+    if (auto it = secondary_storages.find(cache_key); it != secondary_storages.end())
+        return {it->second, key_to_use};
+
+    Poco::AutoPtr<Poco::Util::MapConfiguration> cfg(new Poco::Util::MapConfiguration);
+    const std::string config_prefix = "object_storages." + cache_key;
+
+    cfg->setString(config_prefix + ".object_storage_type", storage_type);
+
+    configure_fn(*cfg, config_prefix);
+
+    auto & factory = ObjectStorageFactory::instance();
+    ObjectStoragePtr storage = factory.create(cache_key, *cfg, config_prefix, context, /*skip_access_check*/ true);
+
+    secondary_storages.emplace(cache_key, storage);
+
+    return {storage, key_to_use};
+}
 
 }
 
@@ -303,101 +329,85 @@ std::pair<DB::ObjectStoragePtr, std::string> resolveObjectStorageForPath(
     #if USE_AWS_S3
     if (target_schema_normalized == "s3" || target_schema_normalized == "https" || target_schema_normalized == "http")
     {
-        try
+        std::string normalized_path = path;
+        if (target_decomposed.scheme == "s3a" || target_decomposed.scheme == "s3n")
         {
-            // Normalize s3a:// and s3n:// to s3:// for S3::URI parsing
-            std::string normalized_path = path;
-            if (target_decomposed.scheme == "s3a" || target_decomposed.scheme == "s3n")
-            {
-                normalized_path = "s3://" + target_decomposed.authority + "/" + target_decomposed.key;
-            }
-            S3::URI s3_uri(normalized_path);
+            normalized_path = "s3://" + target_decomposed.authority + "/" + target_decomposed.key;
+        }
+        S3::URI s3_uri(normalized_path);
 
-            std::string key_to_use = s3_uri.key;
+        std::string key_to_use = s3_uri.key;
 
-            bool use_base_storage = false;
-            if (base_storage->getType() == ObjectStorageType::S3)
+        bool use_base_storage = false;
+        if (base_storage->getType() == ObjectStorageType::S3)
+        {
+            if (auto s3_storage = std::dynamic_pointer_cast<S3ObjectStorage>(base_storage))
             {
-                if (auto s3_storage = std::dynamic_pointer_cast<S3ObjectStorage>(base_storage))
-                {
-                    const std::string base_bucket = s3_storage->getObjectsNamespace();
-                    const std::string base_endpoint = s3_storage->getDescription();
-                    
-                    if (s3URIMatches(s3_uri, base_bucket, base_endpoint, target_schema_normalized))
-                        use_base_storage = true;
-                }
-            }
-            
-            // Also check if table_location matches
-            if (!use_base_storage && (base_schema_normalized == "s3" || base_schema_normalized == "https" || base_schema_normalized == "http"))
-            {
-                // Normalize s3a:// and s3n:// in table_location to s3:// for S3::URI parsing
-                std::string normalized_table_location = table_location;
-                if (table_location_decomposed.scheme == "s3a" || table_location_decomposed.scheme == "s3n")
-                {
-                    normalized_table_location = "s3://" + table_location_decomposed.authority + "/" + table_location_decomposed.key;
-                }
-                S3::URI base_s3_uri(normalized_table_location);
-                
-                if (s3URIMatches(s3_uri, base_s3_uri.bucket, base_s3_uri.endpoint, target_schema_normalized))
+                const std::string base_bucket = s3_storage->getObjectsNamespace();
+                const std::string base_endpoint = s3_storage->getDescription();
+
+                if (s3URIMatches(s3_uri, base_bucket, base_endpoint, target_schema_normalized))
                     use_base_storage = true;
             }
-            
-            if (use_base_storage)
-                return {base_storage, key_to_use};
-
-            const std::string storage_cache_key = "s3://" + s3_uri.bucket + "@" + (s3_uri.endpoint.empty() ? "amazonaws.com" : s3_uri.endpoint);
-
-            if (auto it = secondary_storages.find(storage_cache_key); it != secondary_storages.end())
-                return {it->second, key_to_use};
-
-            Poco::AutoPtr<Poco::Util::MapConfiguration> cfg(new Poco::Util::MapConfiguration);
-            const std::string config_prefix = "object_storages." + storage_cache_key;
-
-            cfg->setString(config_prefix + ".object_storage_type", "s3");
-
-            // Use the full endpoint or construct it from bucket
-            std::string endpoint = s3_uri.endpoint.empty()
-                ? ("https://" + s3_uri.bucket + ".s3.amazonaws.com")
-                : s3_uri.endpoint;
-            cfg->setString(config_prefix + ".endpoint", endpoint);
-
-            // Copy credentials from base storage if it's also S3
-            if (base_storage->getType() == ObjectStorageType::S3)
+        }
+        
+        if (!use_base_storage && (base_schema_normalized == "s3" || base_schema_normalized == "https" || base_schema_normalized == "http"))
+        {
+            std::string normalized_table_location = table_location;
+            if (table_location_decomposed.scheme == "s3a" || table_location_decomposed.scheme == "s3n")
             {
-                if (auto s3_storage = std::dynamic_pointer_cast<S3ObjectStorage>(base_storage))
-                {
-                    if (auto s3_client = s3_storage->tryGetS3StorageClient())
-                    {
-                        const auto credentials = s3_client->getCredentials();
-                        const String & access_key_id = credentials.GetAWSAccessKeyId();
-                        const String & secret_access_key = credentials.GetAWSSecretKey();
-                        const String & session_token = credentials.GetSessionToken();
-                        const String & region = s3_client->getRegion();
+                normalized_table_location = "s3://" + table_location_decomposed.authority + "/" + table_location_decomposed.key;
+            }
+            S3::URI base_s3_uri(normalized_table_location);
+            
+            if (s3URIMatches(s3_uri, base_s3_uri.bucket, base_s3_uri.endpoint, target_schema_normalized))
+                use_base_storage = true;
+        }
+        
+        if (use_base_storage)
+            return {base_storage, key_to_use};
 
-                        if (!access_key_id.empty())
-                            cfg->setString(config_prefix + ".access_key_id", access_key_id);
-                        if (!secret_access_key.empty())
-                            cfg->setString(config_prefix + ".secret_access_key", secret_access_key);
-                        if (!session_token.empty())
-                            cfg->setString(config_prefix + ".session_token", session_token);
-                        if (!region.empty())
-                            cfg->setString(config_prefix + ".region", region);
+        const std::string storage_cache_key = "s3://" + s3_uri.bucket + "@" + (s3_uri.endpoint.empty() ? "amazonaws.com" : s3_uri.endpoint);
+
+        return getOrCreateStorage(
+            storage_cache_key,
+            key_to_use,
+            "s3",
+            secondary_storages,
+            context,
+            [&](Poco::Util::MapConfiguration & cfg, const std::string & config_prefix)
+            {
+                // Use the full endpoint or construct it from bucket
+                std::string endpoint = s3_uri.endpoint.empty()
+                    ? ("https://" + s3_uri.bucket + ".s3.amazonaws.com")
+                    : s3_uri.endpoint;
+                cfg.setString(config_prefix + ".endpoint", endpoint);
+
+                // Copy credentials from base storage if it's also S3
+                if (base_storage->getType() == ObjectStorageType::S3)
+                {
+                    if (auto s3_storage = std::dynamic_pointer_cast<S3ObjectStorage>(base_storage))
+                    {
+                        if (auto s3_client = s3_storage->tryGetS3StorageClient())
+                        {
+                            const auto credentials = s3_client->getCredentials();
+                            const String & access_key_id = credentials.GetAWSAccessKeyId();
+                            const String & secret_access_key = credentials.GetAWSSecretKey();
+                            const String & session_token = credentials.GetSessionToken();
+                            const String & region = s3_client->getRegion();
+
+                            if (!access_key_id.empty())
+                                cfg.setString(config_prefix + ".access_key_id", access_key_id);
+                            if (!secret_access_key.empty())
+                                cfg.setString(config_prefix + ".secret_access_key", secret_access_key);
+                            if (!session_token.empty())
+                                cfg.setString(config_prefix + ".session_token", session_token);
+                            if (!region.empty())
+                                cfg.setString(config_prefix + ".region", region);
+                        }
                     }
                 }
-            }
-
-            auto & factory = DB::ObjectStorageFactory::instance();
-
-            DB::ObjectStoragePtr storage = factory.create(storage_cache_key, *cfg, config_prefix, context, /*skip_access_check*/ true);
-
-            secondary_storages.emplace(storage_cache_key, storage);
-            return {storage, key_to_use};
-        }
-        catch (const Exception &) // NOLINT
-        {
-            // If S3::URI parsing fails, fall back to the old logic
-        }
+            });
     }
     #endif
 
@@ -430,35 +440,13 @@ std::pair<DB::ObjectStoragePtr, std::string> resolveObjectStorageForPath(
     }
 
     const std::string cache_key = target_schema_normalized + "://" + target_decomposed.authority;
-    if (auto it = secondary_storages.find(cache_key); it != secondary_storages.end())
-    {
-        return {it->second, target_decomposed.key};
-    }
-
-    /// TODO: maybe do not invent new configuration. Use old one and clean up later
-    Poco::AutoPtr<Poco::Util::MapConfiguration> cfg(new Poco::Util::MapConfiguration);
 
     const std::string type_for_factory = factoryTypeForScheme(target_schema_normalized);
     if (type_for_factory.empty())
         throw DB::Exception(DB::ErrorCodes::BAD_ARGUMENTS, "Unsupported storage scheme '{}' in path '{}'", target_schema_normalized, path);
 
-    const std::string config_prefix = "object_storages." + cache_key;
-
-    cfg->setString(config_prefix + ".object_storage_type", type_for_factory);
-
-    if (target_schema_normalized == "s3" || target_schema_normalized == "abfs")
-    {
-        cfg->setString(config_prefix + ".endpoint", target_schema_normalized + "://" + target_decomposed.authority);
-    }
-    else if (target_schema_normalized == "hdfs")
-    {
-        // HDFS endpoint must end with '/'
-        auto endpoint = target_schema_normalized + "://" + target_decomposed.authority;
-        if (!endpoint.empty() && endpoint.back() != '/')
-            endpoint.push_back('/');
-        cfg->setString(config_prefix + ".endpoint", endpoint);
-    }
-    else if (target_schema_normalized == "file")
+    // Handle file:// URIs separately as they need special path handling
+    if (target_schema_normalized == "file")
     {
         // For file:// URIs, extract the directory path
         // file:///absolute/path/to/file -> path = /absolute/path/to/, key = /absolute/path/to/file (full path)
@@ -469,37 +457,44 @@ std::pair<DB::ObjectStoragePtr, std::string> resolveObjectStorageForPath(
         
         // Ensure directory path ends with /
         if (dir_path.empty() || dir_path == "/")
-        {
-            // Root directory
             dir_path = "/";
-        }
         else if (dir_path.back() != '/')
-        {
             dir_path += '/';
-        }
         
-        cfg->setString(config_prefix + ".path", dir_path);
-        
-        auto & factory = DB::ObjectStorageFactory::instance();
-
-        // Also use the cache key as a (unique) storage name
-        DB::ObjectStoragePtr storage = factory.create(cache_key, *cfg, config_prefix, context, /*skip_access_check*/ true);
-
-        secondary_storages.emplace(cache_key, storage);
-
-        // For local storage, getObjectMetadata expects the full path, not just the filename
-        // Return the full absolute path as the key
-        return {storage, full_path};
+        return getOrCreateStorage(
+            cache_key,
+            full_path,  // For local storage, return full path as key
+            type_for_factory,
+            secondary_storages,
+            context,
+            [&](Poco::Util::MapConfiguration & cfg, const std::string & config_prefix)
+            {
+                cfg.setString(config_prefix + ".path", dir_path);
+            });
     }
 
-    auto & factory = DB::ObjectStorageFactory::instance();
-
-    // Also use the cache key as a (unique) storage name
-    DB::ObjectStoragePtr storage = factory.create(cache_key, *cfg, config_prefix, context, /*skip_access_check*/ true);
-
-    secondary_storages.emplace(cache_key, storage);
-
-    return {storage, target_decomposed.key};
+    // Handle other storage types (s3, abfs, hdfs, etc.)
+    return getOrCreateStorage(
+        cache_key,
+        target_decomposed.key,
+        type_for_factory,
+        secondary_storages,
+        context,
+        [&](Poco::Util::MapConfiguration & cfg, const std::string & config_prefix)
+        {
+            if (target_schema_normalized == "s3" || target_schema_normalized == "abfs")
+            {
+                cfg.setString(config_prefix + ".endpoint", target_schema_normalized + "://" + target_decomposed.authority);
+            }
+            else if (target_schema_normalized == "hdfs")
+            {
+                // HDFS endpoint must end with '/'
+                auto endpoint = target_schema_normalized + "://" + target_decomposed.authority;
+                if (!endpoint.empty() && endpoint.back() != '/')
+                    endpoint.push_back('/');
+                cfg.setString(config_prefix + ".endpoint", endpoint);
+            }
+        });
 }
 
 }
