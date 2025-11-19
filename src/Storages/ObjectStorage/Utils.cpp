@@ -88,7 +88,7 @@ bool s3URIMatches(const S3::URI & target_uri, const std::string & base_bucket, c
 }
 #endif
 
-std::pair<ObjectStoragePtr, std::string> getOrCreateStorage(
+std::pair<ObjectStoragePtr, std::string> getOrCreateStorageAndKey(
     const std::string & cache_key,
     const std::string & key_to_use,
     const std::string & storage_type,
@@ -114,6 +114,43 @@ std::pair<ObjectStoragePtr, std::string> getOrCreateStorage(
     return {storage, key_to_use};
 }
 
+std::string normalizePathToStorageRoot(const std::string & table_location, const std::string & path)
+{
+    if (table_location.empty())
+    {
+        if (!path.empty() && path.front() == '/')
+            return path.substr(1);
+        return path;
+    }
+
+    if (isAbsolutePath(path))
+        return SchemeAuthorityKey(path).key; // Absolute path, return the key part
+
+    SchemeAuthorityKey base{table_location};
+    if (base.key.empty())
+        return path; // Table location is empty, return the path as is
+
+    std::string base_key_trimmed = base.key;
+    while (!base_key_trimmed.empty() && base_key_trimmed.front() == '/')
+        base_key_trimmed = base_key_trimmed.substr(1);
+    while (!base_key_trimmed.empty() && base_key_trimmed.back() == '/')
+        base_key_trimmed.pop_back();
+
+    std::string rel_path = path;
+    while (!rel_path.empty() && rel_path.front() == '/')
+        rel_path = rel_path.substr(1);
+
+    if (!base_key_trimmed.empty() && (rel_path == base_key_trimmed || rel_path.starts_with(base_key_trimmed + "/")))
+        return normalizePathString(rel_path);  // Path already includes table location
+
+    std::string result = base.key;
+    if (!result.empty() && result.back() != '/')
+        result += '/';
+    result += rel_path;
+
+    return normalizePathString(result);
+}
+
 }
 
 // TODO: handle https://s3.amazonaws.com/bucketname/... properly
@@ -122,7 +159,6 @@ SchemeAuthorityKey::SchemeAuthorityKey(const std::string & uri)
     if (uri.empty())
         return;
 
-    // scheme://authority/path
     if (auto scheme_sep = uri.find("://"); scheme_sep != std::string_view::npos)
     {
         scheme = Poco::toLower(uri.substr(0, scheme_sep));
@@ -133,7 +169,7 @@ SchemeAuthorityKey::SchemeAuthorityKey(const std::string & uri)
         if (slash == std::string_view::npos)
         {
             authority = std::string(rest);
-            key = "/";   // Happy debugging. FIXME: throw exception, path obviously incorrect
+            key = "/";   // Path obviously incorrect, but it will be dealt with by caller
             return;
         }
         authority = std::string(rest.substr(0, slash));
@@ -149,7 +185,7 @@ SchemeAuthorityKey::SchemeAuthorityKey(const std::string & uri)
         return;
     }
 
-    // Relative path, return as is
+    // Relative path
     key = std::string(uri);
 }
 
@@ -251,43 +287,6 @@ void validateSupportedColumns(
     }
 }
 
-std::string normalizePathToStorageRoot(const std::string & table_location, const std::string & path)
-{
-    if (table_location.empty())
-    {
-        if (!path.empty() && path.front() == '/')
-            return path.substr(1);
-        return path;
-    }
-
-    if (isAbsolutePath(path))
-        return SchemeAuthorityKey(path).key; // Absolute path, return the key part
-
-    SchemeAuthorityKey base{table_location};
-    if (base.key.empty())
-        return path; // Table location is empty, return the path as is
-
-    std::string base_key_trimmed = base.key;
-    while (!base_key_trimmed.empty() && base_key_trimmed.front() == '/')
-        base_key_trimmed = base_key_trimmed.substr(1);
-    while (!base_key_trimmed.empty() && base_key_trimmed.back() == '/')
-        base_key_trimmed.pop_back();
-
-    std::string rel_path = path;
-    while (!rel_path.empty() && rel_path.front() == '/')
-        rel_path = rel_path.substr(1);
-
-    if (!base_key_trimmed.empty() && (rel_path == base_key_trimmed || rel_path.starts_with(base_key_trimmed + "/")))
-        return normalizePathString(rel_path);  // Path already includes table location
-
-    std::string result = base.key;
-    if (!result.empty() && result.back() != '/')
-        result += '/';
-    result += rel_path;
-
-    return normalizePathString(result);
-}
-
 std::string makeAbsolutePath(const std::string & table_location, const std::string & path)
 {
     if (isAbsolutePath(path))
@@ -369,7 +368,7 @@ std::pair<DB::ObjectStoragePtr, std::string> resolveObjectStorageForPath(
 
         const std::string storage_cache_key = "s3://" + s3_uri.bucket + "@" + (s3_uri.endpoint.empty() ? "amazonaws.com" : s3_uri.endpoint);
 
-        return getOrCreateStorage(
+        return getOrCreateStorageAndKey(
             storage_cache_key,
             key_to_use,
             "s3",
@@ -412,32 +411,46 @@ std::pair<DB::ObjectStoragePtr, std::string> resolveObjectStorageForPath(
     #endif
 
     #if USE_HDFS
-    if (target_schema_normalized == "hdfs" && base_storage->getType() == ObjectStorageType::HDFS)
+    if (target_schema_normalized == "hdfs")
     {
-        if (auto hdfs_storage = std::dynamic_pointer_cast<HDFSObjectStorage>(base_storage))
+        bool use_base_storage = false;
+        
+        // Check if base_storage matches (only if it's HDFS)
+        if (base_storage->getType() == ObjectStorageType::HDFS)
         {
-            const std::string base_url = hdfs_storage->getDescription();
-            // Extract endpoint from base URL (hdfs://namenode:port/path -> hdfs://namenode:port)
-            std::string base_endpoint;
-            if (auto pos = base_url.find('/', base_url.find("//") + 2); pos != std::string::npos)
-                base_endpoint = base_url.substr(0, pos);
-            else
-                base_endpoint = base_url;
-            
-            // For HDFS, compare endpoints (namenode addresses)
-            std::string target_endpoint = target_schema_normalized + "://" + target_decomposed.authority;
-            
-            if (base_endpoint == target_endpoint)
-                return {base_storage, target_decomposed.key};
+            if (auto hdfs_storage = std::dynamic_pointer_cast<HDFSObjectStorage>(base_storage))
+            {
+                const std::string base_url = hdfs_storage->getDescription();
+                // Extract endpoint from base URL (hdfs://namenode:port/path -> hdfs://namenode:port)
+                std::string base_endpoint;
+                if (auto pos = base_url.find('/', base_url.find("//") + 2); pos != std::string::npos)
+                    base_endpoint = base_url.substr(0, pos);
+                else
+                    base_endpoint = base_url;
+                
+                // For HDFS, compare endpoints (namenode addresses)
+                std::string target_endpoint = target_schema_normalized + "://" + target_decomposed.authority;
+                
+                if (base_endpoint == target_endpoint)
+                    use_base_storage = true;
+                
+                // Also check if table_location matches
+                if (!use_base_storage && base_schema_normalized == "hdfs")
+                {
+                    if (table_location_decomposed.authority == target_decomposed.authority)
+                        use_base_storage = true;
+                }
+            }
         }
+        
+        if (use_base_storage)
+            return {base_storage, target_decomposed.key};
     }
     #endif
 
-    // Reuse base storage if scheme and authority (bucket) matches
+    /// Fallback for schemes not handled above (e.g., abfs, file)
     if (base_schema_normalized == target_schema_normalized && table_location_decomposed.authority == target_decomposed.authority)
-    {
         return {base_storage, target_decomposed.key};
-    }
 
     const std::string cache_key = target_schema_normalized + "://" + target_decomposed.authority;
 
@@ -445,44 +458,33 @@ std::pair<DB::ObjectStoragePtr, std::string> resolveObjectStorageForPath(
     if (type_for_factory.empty())
         throw DB::Exception(DB::ErrorCodes::BAD_ARGUMENTS, "Unsupported storage scheme '{}' in path '{}'", target_schema_normalized, path);
 
-    // Handle file:// URIs separately as they need special path handling
+    std::string key_to_use = target_decomposed.key;
     if (target_schema_normalized == "file")
-    {
-        // For file:// URIs, extract the directory path
-        // file:///absolute/path/to/file -> path = /absolute/path/to/, key = /absolute/path/to/file (full path)
-        std::string full_path = "/" + target_decomposed.key;  // Reconstruct full path
-        std::filesystem::path fs_path(full_path);
-        std::filesystem::path parent = fs_path.parent_path();
-        std::string dir_path = parent.string();
-        
-        // Ensure directory path ends with /
-        if (dir_path.empty() || dir_path == "/")
-            dir_path = "/";
-        else if (dir_path.back() != '/')
-            dir_path += '/';
-        
-        return getOrCreateStorage(
-            cache_key,
-            full_path,  // For local storage, return full path as key
-            type_for_factory,
-            secondary_storages,
-            context,
-            [&](Poco::Util::MapConfiguration & cfg, const std::string & config_prefix)
-            {
-                cfg.setString(config_prefix + ".path", dir_path);
-            });
-    }
+        key_to_use = "/" + target_decomposed.key;  // file:///absolute/path/to/file -> key = /absolute/path/to/file (full POSIX path)
 
-    // Handle other storage types (s3, abfs, hdfs, etc.)
-    return getOrCreateStorage(
+    /// Handle storage types that need new storage creation
+    return getOrCreateStorageAndKey(
         cache_key,
-        target_decomposed.key,
+        key_to_use,
         type_for_factory,
         secondary_storages,
         context,
         [&](Poco::Util::MapConfiguration & cfg, const std::string & config_prefix)
         {
-            if (target_schema_normalized == "s3" || target_schema_normalized == "abfs")
+            if (target_schema_normalized == "file")
+            {
+                std::filesystem::path fs_path(key_to_use);
+                std::filesystem::path parent = fs_path.parent_path();
+                std::string dir_path = parent.string();
+                
+                if (dir_path.empty() || dir_path == "/")
+                    dir_path = "/";
+                else if (dir_path.back() != '/')
+                    dir_path += '/';
+                
+                cfg.setString(config_prefix + ".path", dir_path);
+            }
+            else if (target_schema_normalized == "abfs")
             {
                 cfg.setString(config_prefix + ".endpoint", target_schema_normalized + "://" + target_decomposed.authority);
             }

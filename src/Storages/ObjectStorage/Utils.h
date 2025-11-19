@@ -49,9 +49,6 @@ std::unique_ptr<ReadBufferFromFileBase> createReadBuffer(
 
 std::string makeAbsolutePath(const std::string & table_location, const std::string & path);
 
-/// Returns path relative to storage root
-std::string normalizePathToStorageRoot(const std::string & table_location, const std::string & path);
-
 /// Resolve object storage and key for reading from that storage
 /// If path is relative -- it must be read from base_storage
 /// Otherwise, look for a suitable storage in secondary_storages
