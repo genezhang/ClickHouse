@@ -67,6 +67,19 @@ bool isAbsolutePath(const std::string & path)
     return false;
 }
 
+std::string normalizePathString(const std::string & path)
+{
+    std::filesystem::path fs_path(path);
+    std::filesystem::path normalized = fs_path.lexically_normal();
+
+    std::string normalized_result = normalized.string();
+
+    while (!normalized_result.empty() && normalized_result.front() == '/')
+        normalized_result = normalized_result.substr(1);
+
+    return normalized_result;
+}
+
 }
 
 // TODO: handle https://s3.amazonaws.com/bucketname/... properly
@@ -240,16 +253,7 @@ std::string normalizePathToStorageRoot(const std::string & table_location, const
     if (!base_key_trimmed.empty() && (rel_path == base_key_trimmed || rel_path.starts_with(base_key_trimmed + "/")))
     {
         // Path already includes table location, return it as-is (normalized to remove any ".." or ".")
-        std::filesystem::path fs_path(rel_path);
-        std::filesystem::path normalized = fs_path.lexically_normal();
-        
-        std::string normalized_result = normalized.string();
-        std::replace(normalized_result.begin(), normalized_result.end(), '\\', '/');
-        
-        while (!normalized_result.empty() && normalized_result.front() == '/')
-            normalized_result = normalized_result.substr(1);
-        
-        return normalized_result;
+        return normalizePathString(rel_path);
     }
 
     // First, try combining and normalizing to see if the path resolves outside the table location
@@ -260,14 +264,7 @@ std::string normalizePathToStorageRoot(const std::string & table_location, const
     combined += rel_path;
 
     // Normalize the path to resolve "..", "."; remove duplicate slashes (just in case)
-    std::filesystem::path fs_path(combined);
-    std::filesystem::path normalized = fs_path.lexically_normal();
-    
-    std::string normalized_result = normalized.string();
-    std::replace(normalized_result.begin(), normalized_result.end(), '\\', '/');
-    
-    while (!normalized_result.empty() && normalized_result.front() == '/')
-        normalized_result = normalized_result.substr(1);
+    std::string normalized_result = normalizePathString(combined);
 
     // Check if the normalized path still starts with base.key (meaning it's under table location)
     // or if it doesn't (meaning it resolved outside, e.g., via "..")
