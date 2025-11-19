@@ -47,13 +47,6 @@ std::unique_ptr<ReadBufferFromFileBase> createReadBuffer(
     const LoggerPtr & log,
     const std::optional<ReadSettings> & read_settings = std::nullopt);
 
-bool isRelativePath(const std::string & path);
-
-bool isSameStorageSchema(const std::string & schema1, const std::string & schema2);
-
-// Returns lowercased and normalized schema / storage type (e.g. s3:// -> "s3")
-std::string extractStorageType(const std::string & path);
-
 std::string makeAbsolutePath(const std::string & table_location, const std::string & path);
 
 // Normalize a path that may be relative to table location to be relative to storage root
