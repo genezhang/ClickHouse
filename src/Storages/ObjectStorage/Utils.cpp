@@ -254,14 +254,12 @@ std::string makeAbsolutePath(const std::string & table_location, const std::stri
     if (isAbsolutePath(path))
         return path;
 
-    auto base = SchemeAuthorityKey(table_location);
+    auto table_location_decomposed = SchemeAuthorityKey(table_location);
 
     std::string normalized_key = normalizePathToStorageRoot(table_location, path);
-    
-    std::string abs_path = "/" + normalized_key;
 
-    if (!base.scheme.empty())
-        return base.scheme + "://" + base.authority + abs_path;
+    if (!table_location_decomposed.scheme.empty())
+        return table_location_decomposed.scheme + "://" + table_location_decomposed.authority + "/" + normalized_key;
 
     return normalized_key;
 }
@@ -274,25 +272,21 @@ std::pair<DB::ObjectStoragePtr, std::string> resolveObjectStorageForPath(
     const DB::ContextPtr & context)
 {
     if (!isAbsolutePath(path))
-    {
-        // For relative paths, normalize to storage root
-        std::string normalized_key = normalizePathToStorageRoot(table_location, path);
-        return {base_storage, normalized_key}; // Relative path definitely goes to base storage
-    }
+        return {base_storage, normalizePathToStorageRoot(table_location, path)}; // Relative path definitely goes to base storage
 
-    SchemeAuthorityKey base{table_location};
-    SchemeAuthorityKey target{path};
+    SchemeAuthorityKey table_location_decomposed{table_location};
+    SchemeAuthorityKey target_decomposed{path};
 
-    if (target.scheme.empty())
+    if (target_decomposed.scheme.empty())
     {
         // Path has no scheme but wasn't caught by isRelativePath
         // Treat it as relative and normalize to storage root
-        std::string normalized_key = normalizePathToStorageRoot(table_location, target.key);
+        std::string normalized_key = normalizePathToStorageRoot(table_location, target_decomposed.key);
         return {base_storage, normalized_key};
     }
 
-    const std::string base_norm = normalizeSchema(base.scheme);
-    const std::string target_norm = normalizeSchema(target.scheme);
+    const std::string base_norm = normalizeSchema(table_location_decomposed.scheme);
+    const std::string target_norm = normalizeSchema(target_decomposed.scheme);
 
     // For S3 URIs, use S3::URI to properly handle all kinds of URIs, e.g. https://s3.amazonaws.com/bucket/... == s3://bucket/...
     #if USE_AWS_S3
@@ -302,9 +296,9 @@ std::pair<DB::ObjectStoragePtr, std::string> resolveObjectStorageForPath(
         {
             // Normalize s3a:// and s3n:// to s3:// for S3::URI parsing
             std::string normalized_path = path;
-            if (target.scheme == "s3a" || target.scheme == "s3n")
+            if (target_decomposed.scheme == "s3a" || target_decomposed.scheme == "s3n")
             {
-                normalized_path = "s3://" + target.authority + "/" + target.key;
+                normalized_path = "s3://" + target_decomposed.authority + "/" + target_decomposed.key;
             }
             S3::URI s3_uri(normalized_path);
 
@@ -337,9 +331,9 @@ std::pair<DB::ObjectStoragePtr, std::string> resolveObjectStorageForPath(
             {
                 // Normalize s3a:// and s3n:// in table_location to s3:// for S3::URI parsing
                 std::string normalized_table_location = table_location;
-                if (base.scheme == "s3a" || base.scheme == "s3n")
+                if (table_location_decomposed.scheme == "s3a" || table_location_decomposed.scheme == "s3n")
                 {
-                    normalized_table_location = "s3://" + base.authority + "/" + base.key;
+                    normalized_table_location = "s3://" + table_location_decomposed.authority + "/" + table_location_decomposed.key;
                 }
                 S3::URI base_s3_uri(normalized_table_location);
 
@@ -432,7 +426,7 @@ std::pair<DB::ObjectStoragePtr, std::string> resolveObjectStorageForPath(
                     base_endpoint = base_url;
                 
                 // For HDFS, compare endpoints (namenode addresses)
-                std::string target_endpoint = target_norm + "://" + target.authority;
+                std::string target_endpoint = target_norm + "://" + target_decomposed.authority;
                 
                 if (base_endpoint == target_endpoint)
                 {
@@ -445,8 +439,8 @@ std::pair<DB::ObjectStoragePtr, std::string> resolveObjectStorageForPath(
         // Also check if table_location is provided and matches
         if (!use_base_storage && base_norm == "hdfs")
         {
-            std::string base_endpoint = base_norm + "://" + base.authority;
-            std::string target_endpoint = target_norm + "://" + target.authority;
+            std::string base_endpoint = base_norm + "://" + table_location_decomposed.authority;
+            std::string target_endpoint = target_norm + "://" + target_decomposed.authority;
             
             if (base_endpoint == target_endpoint)
             {
@@ -455,19 +449,19 @@ std::pair<DB::ObjectStoragePtr, std::string> resolveObjectStorageForPath(
         }
         
         if (use_base_storage)
-            return {base_storage, target.key};
+            return {base_storage, target_decomposed.key};
     }
 
     // Reuse base storage if scheme and authority (bucket) matches
-    if (base_norm == target_norm && base.authority == target.authority)
+    if (base_norm == target_norm && table_location_decomposed.authority == target_decomposed.authority)
     {
-        return {base_storage, target.key};
+        return {base_storage, target_decomposed.key};
     }
 
-    const std::string cache_key = target_norm + "://" + target.authority;
+    const std::string cache_key = target_norm + "://" + target_decomposed.authority;
     if (auto it = secondary_storages.find(cache_key); it != secondary_storages.end())
     {
-        return {it->second, target.key};
+        return {it->second, target_decomposed.key};
     }
 
     /// TODO: maybe do not invent new configuration. Use old one and clean up later
@@ -483,12 +477,12 @@ std::pair<DB::ObjectStoragePtr, std::string> resolveObjectStorageForPath(
 
     if (target_norm == "s3" || target_norm == "abfs")
     {
-        cfg->setString(config_prefix + ".endpoint", target_norm + "://" + target.authority);
+        cfg->setString(config_prefix + ".endpoint", target_norm + "://" + target_decomposed.authority);
     }
     else if (target_norm == "hdfs")
     {
         // HDFS endpoint must end with '/'
-        auto endpoint = target_norm + "://" + target.authority;
+        auto endpoint = target_norm + "://" + target_decomposed.authority;
         if (!endpoint.empty() && endpoint.back() != '/')
             endpoint.push_back('/');
         cfg->setString(config_prefix + ".endpoint", endpoint);
@@ -497,7 +491,7 @@ std::pair<DB::ObjectStoragePtr, std::string> resolveObjectStorageForPath(
     {
         // For file:// URIs, extract the directory path
         // file:///absolute/path/to/file -> path = /absolute/path/to/, key = /absolute/path/to/file (full path)
-        std::string full_path = "/" + target.key;  // Reconstruct full path
+        std::string full_path = "/" + target_decomposed.key;  // Reconstruct full path
         std::filesystem::path fs_path(full_path);
         std::filesystem::path parent = fs_path.parent_path();
         std::string dir_path = parent.string();
@@ -534,7 +528,7 @@ std::pair<DB::ObjectStoragePtr, std::string> resolveObjectStorageForPath(
 
     secondary_storages.emplace(cache_key, storage);
 
-    return {storage, target.key};
+    return {storage, target_decomposed.key};
 }
 
 }
