@@ -45,11 +45,6 @@ std::string normalizeSchema(const std::string & schema)
     return schema_lowercase;
 }
 
-std::string endpoint_cache_key(const std::string & normalized_scheme, const std::string & authority)
-{
-    return normalized_scheme + "://" + authority;
-}
-
 std::string factoryTypeForScheme(const std::string & normalized_scheme)
 {
     if (normalized_scheme == "s3") return "s3";
@@ -221,26 +216,17 @@ std::string normalizePathToStorageRoot(const std::string & table_location, const
 {
     if (table_location.empty())
     {
-        // Even when table_location is empty, normalize paths that start with '/'
-        std::string result = path;
-        if (!result.empty() && result.front() == '/')
-            result = result.substr(1);
-        return result;
+        if (!path.empty() && path.front() == '/')
+            return path.substr(1);
+        return path;
     }
 
     if (isAbsolutePath(path))
-    {
-        SchemeAuthorityKey target{path};
-        return target.key;
-    }
+        return SchemeAuthorityKey(path).key; // Absolute path, return the key part
 
     SchemeAuthorityKey base{table_location};
     if (base.key.empty())
-        return path;
-
-    std::string rel_path = path;
-    if (!rel_path.empty() && rel_path.front() == '/')
-        rel_path = rel_path.substr(1);
+        return path; // Table location is empty, return the path as is
 
     std::string base_key_trimmed = base.key;
     while (!base_key_trimmed.empty() && base_key_trimmed.front() == '/')
@@ -248,37 +234,19 @@ std::string normalizePathToStorageRoot(const std::string & table_location, const
     while (!base_key_trimmed.empty() && base_key_trimmed.back() == '/')
         base_key_trimmed.pop_back();
 
-    // Check if the path already starts with the base.key (table location)
-    // This handles cases where paths in metadata are already absolute within the storage
+    std::string rel_path = path;
+    while (!rel_path.empty() && rel_path.front() == '/')
+        rel_path = rel_path.substr(1);
+
     if (!base_key_trimmed.empty() && (rel_path == base_key_trimmed || rel_path.starts_with(base_key_trimmed + "/")))
-    {
-        // Path already includes table location, return it as-is (normalized to remove any ".." or ".")
-        return normalizePathString(rel_path);
-    }
+        return normalizePathString(rel_path);  // Path already includes table location
 
-    // First, try combining and normalizing to see if the path resolves outside the table location
-    // This handles cases where paths use ".." to go up from table location to shared parent
-    std::string combined = base.key;
-    if (!combined.empty() && combined.back() != '/')
-        combined += '/';
-    combined += rel_path;
+    std::string result = base.key;
+    if (!result.empty() && result.back() != '/')
+        result += '/';
+    result += rel_path;
 
-    // Normalize the path to resolve "..", "."; remove duplicate slashes (just in case)
-    std::string normalized_result = normalizePathString(combined);
-
-    // Check if the normalized path still starts with base.key (meaning it's under table location)
-    // or if it doesn't (meaning it resolved outside, e.g., via "..")
-    if (!normalized_result.empty() && !base.key.empty())
-    {
-        // If normalized path doesn't start with base.key, it means the original path
-        // used ".." to go outside the table location - use the normalized path as-is
-        if (!normalized_result.starts_with(base.key + "/") && normalized_result != base.key)
-        {
-            return normalized_result;
-        }
-    }
-
-    return normalized_result;
+    return normalizePathString(result);
 }
 
 std::string makeAbsolutePath(const std::string & table_location, const std::string & path)
@@ -496,7 +464,7 @@ std::pair<DB::ObjectStoragePtr, std::string> resolveObjectStorageForPath(
         return {base_storage, target.key};
     }
 
-    const std::string cache_key = endpoint_cache_key(target_norm, target.authority);
+    const std::string cache_key = target_norm + "://" + target.authority;
     if (auto it = secondary_storages.find(cache_key); it != secondary_storages.end())
     {
         return {it->second, target.key};
