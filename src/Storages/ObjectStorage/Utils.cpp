@@ -401,50 +401,27 @@ std::pair<DB::ObjectStoragePtr, std::string> resolveObjectStorageForPath(
     }
     #endif
 
-    // For HDFS URIs, check if we can reuse base storage
-    if (target_schema_normalized == "hdfs")
+    #if USE_HDFS
+    if (target_schema_normalized == "hdfs" && base_storage->getType() == ObjectStorageType::HDFS)
     {
-        // Check if base storage is HDFS and matches the path's endpoint
-        bool use_base_storage = false;
-        if (base_storage->getType() == ObjectStorageType::HDFS)
+        if (auto hdfs_storage = std::dynamic_pointer_cast<HDFSObjectStorage>(base_storage))
         {
-            #if USE_HDFS
-            if (auto hdfs_storage = std::dynamic_pointer_cast<HDFSObjectStorage>(base_storage))
-            {
-                const std::string base_url = hdfs_storage->getDescription();
-                // Extract endpoint from base URL (hdfs://namenode:port/path -> hdfs://namenode:port)
-                std::string base_endpoint;
-                if (auto pos = base_url.find('/', base_url.find("//") + 2); pos != std::string::npos)
-                    base_endpoint = base_url.substr(0, pos);
-                else
-                    base_endpoint = base_url;
-                
-                // For HDFS, compare endpoints (namenode addresses)
-                std::string target_endpoint = target_schema_normalized + "://" + target_decomposed.authority;
-                
-                if (base_endpoint == target_endpoint)
-                {
-                    use_base_storage = true;
-                }
-            }
-            #endif
-        }
-        
-        // Also check if table_location is provided and matches
-        if (!use_base_storage && base_schema_normalized == "hdfs")
-        {
-            std::string base_endpoint = base_schema_normalized + "://" + table_location_decomposed.authority;
+            const std::string base_url = hdfs_storage->getDescription();
+            // Extract endpoint from base URL (hdfs://namenode:port/path -> hdfs://namenode:port)
+            std::string base_endpoint;
+            if (auto pos = base_url.find('/', base_url.find("//") + 2); pos != std::string::npos)
+                base_endpoint = base_url.substr(0, pos);
+            else
+                base_endpoint = base_url;
+            
+            // For HDFS, compare endpoints (namenode addresses)
             std::string target_endpoint = target_schema_normalized + "://" + target_decomposed.authority;
             
             if (base_endpoint == target_endpoint)
-            {
-                use_base_storage = true;
-            }
+                return {base_storage, target_decomposed.key};
         }
-        
-        if (use_base_storage)
-            return {base_storage, target_decomposed.key};
     }
+    #endif
 
     // Reuse base storage if scheme and authority (bucket) matches
     if (base_schema_normalized == target_schema_normalized && table_location_decomposed.authority == target_decomposed.authority)
